@@ -7,8 +7,8 @@ import pandas as pd
 from src.config import load_config
 from src.combinations import add_combinations
 from src.data import attach_features, check_feature_table, feature_columns, load_data
-from src.ensemble import read_predictions
-from src.features import extract_features
+from src.ensemble import PREDICTION_PREFIX, read_predictions
+from src.features import extract_features, find_images
 from src.models import build_model, expand_grid, model_columns, uses_images
 from src.tuning import tune_models
 from src.validation import cross_validate, make_folds
@@ -134,11 +134,110 @@ def run(config):
     return results
 
 
+def archived_inputs(config):
+    """Метки и порядок строк берём из тех же CSV, на которых получен результат прогона 11."""
+    archive = Path("runs/11-features")
+    data = config["data"]
+    key, target = data["id_column"], data["target"]
+    train, test = load_data({**data, "dir": archive, "train_file": "oof_base.csv", "test_file": "test_base.csv"})
+    files = [{"oof": archive / "oof_base.csv", "test": archive / "test_base.csv"}, *config["predictions"][1:]]
+    return attach_predictions(train[[key, target, "source", "variant"]], test[[key]], files, key)
+
+
+def retrain_inputs(config, data_dir):
+    """Проверяет входы до обучения и выбирает пять табличных моделей и две EfficientNetB0."""
+    key = config["data"]["id_column"]
+    train, test = load_data({**config["data"], "dir": data_dir})
+    names = pd.concat([train[key], test[key]], ignore_index=True)
+    find_images(names, data_dir)
+    table = prepare_feature_table(config["features"], names, key)
+    models = load_config("experiments/ensemble_base.yaml")["models"]
+    cnn = load_config("experiments/cnn.yaml")["models"]
+    for name in ("cnn_efficientnet", "cnn_efficientnet_crop"):
+        models[name] = {**cnn[name], "params": {**cnn[name]["params"], "images_dir": data_dir}}
+    return attach_features(train, table, key), attach_features(test, table, key), models
+
+
+def run_best_ensemble(*, retrain=False, seeds=None, data_dir="data"):
+    """Воспроизводит прогон 11 или заново обучает ансамбль на каждом групповом разбиении."""
+    config = load_config("experiments/ensemble.yaml")
+    key, target = config["data"]["id_column"], config["data"]["target"]
+    name = "stacking_predictions"
+    stack = config["models"][name]
+    root = Path("outputs/best_ensemble") / ("retrain" if retrain else "archived")
+    fold_seed = config["validation"]["seed"]
+    stack_seed = stack["params"]["random_state"]
+    if retrain:
+        train, test, models = retrain_inputs(config, data_dir)
+        columns = feature_columns(train, key, target)
+        runs = [(seed, stack_seed) for seed in (seeds or [fold_seed])]
+    else:
+        train, test = archived_inputs(config)
+        runs = [(fold_seed, seed) for seed in (seeds or [stack_seed])]
+
+    scores = []
+    for fold_seed, stack_seed in runs:
+        print(f"Разбиение: seed {fold_seed}, стекер: seed {stack_seed}", flush=True)
+        folds = config_folds(config, train, target, fold_seed)
+        run_dir = root / (f"fold_seed_{fold_seed}" if retrain else f"stack_seed_{stack_seed}")
+        run_dir.mkdir(parents=True, exist_ok=True)
+        stack_train, stack_test = train, test
+        if retrain:
+            base_results, base = evaluate_models(models, folds, train, test, columns, target)
+            base_dir = run_dir / "base"
+            base_dir.mkdir(exist_ok=True)
+            base_results.to_csv(base_dir / "results.csv", index=False)
+            save_predictions(base, train, test, key, target, base_dir)
+            stack_train = train.assign(**{PREDICTION_PREFIX + k: oof for k, (oof, _) in base.items()})
+            stack_test = test.assign(**{PREDICTION_PREFIX + k: pred for k, (_, pred) in base.items()})
+
+        inputs = model_columns(stack, stack_train.columns)
+        if len(inputs) != 7:
+            raise ValueError("Для стекинга прогона 11 нужны прогнозы семи моделей")
+        model = {**stack, "params": {**stack["params"], "random_state": stack_seed}}
+        results, predictions = evaluate_models({name: model}, folds, stack_train, stack_test, inputs, target)
+        save_predictions(predictions, train, test, key, target, run_dir)
+        test[[key]].assign(**{target: predictions[name][1]}).to_csv(
+            run_dir / "submission.csv", index=False, lineterminator="\n")
+        results.to_csv(run_dir / "results.csv", index=False)
+        scores.append({"fold_seed": fold_seed, "stack_seed": stack_seed, **results.iloc[0].to_dict()})
+        print(f"Сабмит сохранён в {run_dir / 'submission.csv'}", flush=True)
+
+    per_seed = pd.DataFrame(scores)
+    per_seed.to_csv(root / "seed_results.csv", index=False)
+    metrics = ["count", "mean", "min", "max"]
+    if len(scores) > 1:
+        metrics.append("std")
+    summary = per_seed["mae"].agg(metrics)
+    summary.to_frame().T.to_csv(root / "seed_summary.csv", index=False)
+    print(summary.to_string())
+    return per_seed
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", default="config.yaml", help="путь к файлу конфигурации")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--config", default="config.yaml", help="путь к файлу конфигурации")
+    mode.add_argument("--best-ensemble", action="store_true", help="воспроизвести стекинг прогона 11")
+    parser.add_argument("--retrain", action="store_true", help="переобучить все модели ансамбля")
+    parser.add_argument("--seeds", nargs="+", type=int, help="seed групповых разбиений при --retrain")
+    parser.add_argument("--stack-seeds", nargs="+", type=int, help="seed стекера на архивных прогнозах")
+    parser.add_argument("--data-dir", help="каталог меток и изображений при --retrain")
     args = parser.parse_args()
-    print(run(load_config(args.config)).to_string(index=False))
+    if args.retrain or args.seeds or args.stack_seeds or args.data_dir:
+        if not args.best_ensemble:
+            parser.error("эти параметры требуют --best-ensemble")
+    if args.best_ensemble:
+        if args.retrain and args.stack_seeds:
+            parser.error("--stack-seeds используется с архивными прогнозами")
+        if not args.retrain and (args.seeds or args.data_dir):
+            parser.error("--seeds и --data-dir требуют --retrain")
+        seeds = args.seeds if args.retrain else args.stack_seeds
+        if seeds and (len(set(seeds)) != len(seeds) or not all(0 <= seed < 2**31 for seed in seeds)):
+            parser.error("укажите уникальные seed от 0 до 2147483647")
+        print(run_best_ensemble(retrain=args.retrain, seeds=seeds, data_dir=args.data_dir or "data").to_string(index=False))
+    else:
+        print(run(load_config(args.config)).to_string(index=False))
 
 
 if __name__ == "__main__":
